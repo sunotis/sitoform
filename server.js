@@ -5,6 +5,13 @@ const Client = require('ssh2-sftp-client');
 const { createClient } = require('@supabase/supabase-js');
 
 const app = express();
+const upload = multer({
+  limits: {
+    fields: 10,
+    files: 1,
+    fieldNestingDepth: 1
+  }
+});
 
 // Middleware
 app.use(cors());
@@ -75,7 +82,7 @@ app.get('/api/artworks', async (req, res) => {
   }
 });
 
-app.post('/api/artworks', multer().single('image'), async (req, res) => {
+app.post('/api/artworks', upload.single('image'), async (req, res) => {
   const { project, year, type, description, order } = req.body;
   const token = req.headers.authorization?.split('Bearer ')[1];
 
@@ -255,7 +262,7 @@ app.patch('/api/artworks/reorder', async (req, res) => {
   }
 });
 
-app.patch('/api/artworks/:id', multer().single('image'), async (req, res) => {
+app.patch('/api/artworks/:id', upload.single('image'), async (req, res) => {
   const { id } = req.params;
   const token = req.headers.authorization?.split('Bearer ')[1];
   const { project, year, type, description, imageurl: bodyImageUrl, order } = req.body;
