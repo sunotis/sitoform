@@ -4,6 +4,8 @@ const multer = require('multer');
 const Client = require('ssh2-sftp-client');
 const { createClient } = require('@supabase/supabase-js');
 
+const { createSnapshotSync, publishGallery } = require('./gallery-snapshot');
+
 const app = express();
 const upload = multer({
   limits: {
@@ -42,6 +44,16 @@ if (missingSftpVars.length > 0) {
   console.error(`Missing SFTP environment variables: ${missingSftpVars.join(', ')}`);
 }
 
+const sftpConfig = {
+  host: process.env.SFTP_HOST,
+  port: parseInt(process.env.SFTP_PORT) || 22,
+  username: process.env.SFTP_USERNAME,
+  password: process.env.SFTP_PASSWORD,
+  retries: 3,
+  readyTimeout: 10000
+};
+const snapshot = createSnapshotSync(() => publishGallery(supabaseClient, sftpConfig));
+
 app.get('/health', (req, res) => {
   const missing = [];
   if (!supabaseKey) missing.push('SUPABASE_SERVICE_ROLE_KEY|SUPABASE_KEY');
@@ -51,6 +63,7 @@ app.get('/health', (req, res) => {
   res.status(status === 'ok' ? 200 : 503).json({
     status,
     timestamp: new Date().toISOString(),
+    gallerySnapshot: snapshot.status(),
     missingEnv: missing
   });
 });
@@ -105,14 +118,6 @@ app.post('/api/artworks', upload.single('image'), async (req, res) => {
 
       const sftp = new Client();
       try {
-        const sftpConfig = {
-          host: process.env.SFTP_HOST,
-          port: parseInt(process.env.SFTP_PORT) || 22,
-          username: process.env.SFTP_USERNAME,
-          password: process.env.SFTP_PASSWORD,
-          retries: 3,
-          readyTimeout: 10000
-        };
         console.log('Attempting SFTP connection:', {
           host: sftpConfig.host,
           port: sftpConfig.port,
@@ -207,7 +212,7 @@ app.post('/api/artworks', upload.single('image'), async (req, res) => {
       }
     }
 
-    res.json({ message: 'Artwork uploaded successfully', imageurl, id: data[0].id });
+    res.json({ message: 'Artwork uploaded successfully', imageurl, id: data[0].id, gallerySnapshot: await snapshot.sync() });
   } catch (error) {
     console.error('Error uploading artwork:', {
       message: error.message,
@@ -250,7 +255,7 @@ app.patch('/api/artworks/reorder', async (req, res) => {
       }
     }
 
-    res.json({ message: 'Order updated successfully' });
+    res.json({ message: 'Order updated successfully', gallerySnapshot: await snapshot.sync() });
   } catch (error) {
     console.error('Error updating order:', {
       message: error.message,
@@ -289,14 +294,6 @@ app.patch('/api/artworks/:id', upload.single('image'), async (req, res) => {
 
       const sftp = new Client();
       try {
-        const sftpConfig = {
-          host: process.env.SFTP_HOST,
-          port: parseInt(process.env.SFTP_PORT) || 22,
-          username: process.env.SFTP_USERNAME,
-          password: process.env.SFTP_PASSWORD,
-          retries: 3,
-          readyTimeout: 10000
-        };
         console.log('Attempting SFTP connection for image update:', {
           host: sftpConfig.host,
           port: sftpConfig.port,
@@ -402,7 +399,7 @@ app.patch('/api/artworks/:id', upload.single('image'), async (req, res) => {
       return res.status(404).json({ error: 'Artwork not found' });
     }
 
-    res.json({ message: 'Artwork updated successfully', imageurl: data[0].imageurl });
+    res.json({ message: 'Artwork updated successfully', imageurl: data[0].imageurl, gallerySnapshot: await snapshot.sync() });
   } catch (error) {
     console.error('Error updating artwork:', {
       message: error.message,
@@ -443,7 +440,7 @@ app.delete('/api/artworks/:id', async (req, res) => {
       throw error;
     }
 
-    res.json({ message: 'Artwork deleted successfully' });
+    res.json({ message: 'Artwork deleted successfully', gallerySnapshot: await snapshot.sync() });
   } catch (error) {
     console.error('Error deleting artwork:', {
       message: error.message,
@@ -456,4 +453,14 @@ app.delete('/api/artworks/:id', async (req, res) => {
 });
 
 const port = process.env.PORT || 3000;
-app.listen(port, () => console.log(`Server running on port ${port}`));
+if (require.main === module) {
+  app.listen(port, () => {
+    console.log(`Server running on port ${port}`);
+    // Reconcile interrupted writes on Render restarts, including cold starts.
+    if (process.env.RENDER === 'true' && supabaseClient && !missingSftpVars.length) {
+      snapshot.sync();
+    }
+  });
+}
+
+module.exports = app;
