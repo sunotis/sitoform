@@ -5,6 +5,7 @@ const Client = require('ssh2-sftp-client');
 const { createClient } = require('@supabase/supabase-js');
 
 const { createSnapshotSync, publishGallery } = require('./gallery-snapshot');
+const { readPositions, moveTo, applyPositions } = require('./artwork-order');
 
 const app = express();
 const upload = multer({
@@ -53,6 +54,13 @@ const sftpConfig = {
   readyTimeout: 10000
 };
 const snapshot = createSnapshotSync(() => publishGallery(supabaseClient, sftpConfig));
+
+// Respond once the database write succeeds. The existing queue handles retries
+// and reconciles the file again on startup if the process is interrupted.
+function saved(res, result) {
+  void snapshot.sync();
+  res.json({ ...result, gallerySnapshot: 'updating' });
+}
 
 app.get('/health', (req, res) => {
   const missing = [];
@@ -153,17 +161,8 @@ app.post('/api/artworks', upload.single('image'), async (req, res) => {
       return res.status(400).json({ error: 'Image file is required' });
     }
 
-    let newOrder;
-    if (order && !isNaN(parseInt(order))) {
-      newOrder = parseInt(order);
-    } else {
-      const { data: maxOrderData } = await supabaseClient
-        .from('artworks')
-        .select('order')
-        .order('order', { ascending: false })
-        .limit(1);
-      newOrder = maxOrderData?.[0]?.order ? maxOrderData[0].order + 1 : 1;
-    }
+    const rows = await readPositions(supabaseClient);
+    const newOrder = (rows.at(-1)?.order || 0) + 1;
 
     console.log('Inserting artwork:', { project, year, type, description, imageurl, order: newOrder });
     const { data, error } = await supabaseClient
@@ -180,39 +179,12 @@ app.post('/api/artworks', upload.single('image'), async (req, res) => {
       throw error;
     }
 
-    if (order && !isNaN(parseInt(order))) {
-      const { data: allArtworks, error: fetchError } = await supabaseClient
-        .from('artworks')
-        .select('*')
-        .order('order', { ascending: true });
-
-      if (fetchError) throw fetchError;
-
-      const updatedArtworks = allArtworks.map((artwork) => {
-        if (artwork.id === data[0].id) {
-          return { ...artwork, order: newOrder };
-        }
-        return artwork;
-      });
-
-      updatedArtworks.sort((a, b) => a.order - b.order);
-      let currentOrder = 1;
-      const finalArtworks = updatedArtworks.map((artwork) => {
-        const newOrderValue = currentOrder;
-        currentOrder++;
-        return { ...artwork, order: newOrderValue };
-      });
-
-      for (const artwork of finalArtworks) {
-        const { error: updateError } = await supabaseClient
-          .from('artworks')
-          .update({ order: artwork.order })
-          .eq('id', artwork.id);
-        if (updateError) throw updateError;
-      }
+    if (Number.isSafeInteger(Number(order)) && Number(order) > 0) {
+      rows.push({ id: data[0].id, order: newOrder });
+      await applyPositions(supabaseClient, rows, moveTo(rows, data[0].id, Number(order)));
     }
 
-    res.json({ message: 'Artwork uploaded successfully', imageurl, id: data[0].id, gallerySnapshot: await snapshot.sync() });
+    saved(res, { message: 'Artwork uploaded successfully', imageurl, id: data[0].id });
   } catch (error) {
     console.error('Error uploading artwork:', {
       message: error.message,
@@ -238,24 +210,10 @@ app.patch('/api/artworks/reorder', async (req, res) => {
       return res.status(401).json({ error: 'Invalid or expired token' });
     }
 
-    console.log('Updating order:', order);
-    for (const { id, order: newOrder } of order) {
-      const { error } = await supabaseClient
-        .from('artworks')
-        .update({ order: newOrder })
-        .eq('id', id);
-      if (error) {
-        console.error('Update order error:', {
-          message: error.message,
-          code: error.code,
-          details: error.details,
-          hint: error.hint
-        });
-        throw error;
-      }
-    }
+    const rows = await readPositions(supabaseClient);
+    await applyPositions(supabaseClient, rows, order);
 
-    res.json({ message: 'Order updated successfully', gallerySnapshot: await snapshot.sync() });
+    saved(res, { message: 'Order updated successfully' });
   } catch (error) {
     console.error('Error updating order:', {
       message: error.message,
@@ -282,8 +240,11 @@ app.patch('/api/artworks/:id', upload.single('image'), async (req, res) => {
       return res.status(401).json({ error: 'Invalid or expired token' });
     }
 
-    let updates = { project, year, type, description };
-    if (order !== undefined) updates.order = parseInt(order);
+    const updates = { project, year, type, description };
+    const position = order === undefined || order === '' ? undefined : Number(order);
+    if (position !== undefined && (!Number.isSafeInteger(position) || position < 1)) {
+      return res.status(400).json({ error: 'Invalid artwork position' });
+    }
 
     let newImageUrl = bodyImageUrl;
     if (req.file) {
@@ -330,52 +291,18 @@ app.patch('/api/artworks/:id', upload.single('image'), async (req, res) => {
       updates.imageurl = newImageUrl;
     }
 
-    if (order !== undefined) {
-      const newOrder = parseInt(order);
-      const { data: allArtworks, error: fetchError } = await supabaseClient
-        .from('artworks')
-        .select('*')
-        .order('order', { ascending: true });
-
-      if (fetchError) {
-        console.error('Fetch artworks error:', {
-          message: fetchError.message,
-          code: fetchError.code,
-          details: fetchError.details,
-          hint: fetchError.hint
-        });
-        throw fetchError;
-      }
-
-      const updatedArtworks = allArtworks.map((artwork) => {
-        if (artwork.id === parseInt(id)) {
-          return { ...artwork, order: newOrder };
-        }
-        return artwork;
-      });
-
-      updatedArtworks.sort((a, b) => a.order - b.order);
-      let currentOrder = 1;
-      const finalArtworks = updatedArtworks.map((artwork) => {
-        const newOrderValue = currentOrder;
-        currentOrder++;
-        return { ...artwork, order: newOrderValue };
-      });
-
-      for (const artwork of finalArtworks) {
-        const { error: updateError } = await supabaseClient
-          .from('artworks')
-          .update({ order: artwork.order })
-          .eq('id', artwork.id);
-        if (updateError) {
-          console.error('Update order error:', {
-            message: updateError.message,
-            code: updateError.code,
-            details: updateError.details,
-            hint: updateError.hint
-          });
-          throw updateError;
-        }
+    // Keep a metadata edit to one UPDATE. A real move also shifts its neighbours.
+    if (position !== undefined) {
+      const { data: current, error: readError } = await supabaseClient
+        .from('artworks').select('id,order').eq('id', id).maybeSingle();
+      if (readError) throw readError;
+      if (!current) return res.status(404).json({ error: 'Artwork not found' });
+      if (current.order !== position) {
+        const rows = await readPositions(supabaseClient);
+        const requested = moveTo(rows, current.id, position);
+        updates.order = requested.find(row => row.id === current.id).order;
+        // The metadata update below writes this row's position as well.
+        await applyPositions(supabaseClient, rows, requested, current.id);
       }
     }
 
@@ -399,7 +326,7 @@ app.patch('/api/artworks/:id', upload.single('image'), async (req, res) => {
       return res.status(404).json({ error: 'Artwork not found' });
     }
 
-    res.json({ message: 'Artwork updated successfully', imageurl: data[0].imageurl, gallerySnapshot: await snapshot.sync() });
+    saved(res, { message: 'Artwork updated successfully', imageurl: data[0].imageurl });
   } catch (error) {
     console.error('Error updating artwork:', {
       message: error.message,
@@ -440,7 +367,7 @@ app.delete('/api/artworks/:id', async (req, res) => {
       throw error;
     }
 
-    res.json({ message: 'Artwork deleted successfully', gallerySnapshot: await snapshot.sync() });
+    saved(res, { message: 'Artwork deleted successfully' });
   } catch (error) {
     console.error('Error deleting artwork:', {
       message: error.message,
